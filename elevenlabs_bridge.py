@@ -9,19 +9,23 @@ Tool calls from ElevenLabs are executed inline (client-side tools) so no
 public webhook URLs are required.
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import json
 import logging
 import os
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import websockets
 from fastapi import WebSocket
 
 from audio_utils import mulaw_to_pcm_16k, pcm_16k_to_mulaw, reset_resample_state
-from tools.booking import book_tee_time, cancel_tee_time, check_availability, get_booking_info
 from tools.weather import get_weather
+
+if TYPE_CHECKING:
+    from config import CourseContext
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +33,10 @@ ELEVENLABS_WS_URL = "wss://api.elevenlabs.io/v1/convai/conversation"
 
 
 class TwilioElevenLabsBridge:
-    def __init__(self, twilio_ws: WebSocket, agent_id: str) -> None:
+    def __init__(self, twilio_ws: WebSocket, ctx: CourseContext) -> None:
         self.twilio_ws = twilio_ws
-        self.agent_id = agent_id
+        self.ctx = ctx
+        self.agent_id = ctx.agent_id
         self.stream_sid: Optional[str] = None
         self.call_sid: Optional[str] = None
         self.el_ws: Optional[websockets.WebSocketClientProtocol] = None
@@ -44,14 +49,12 @@ class TwilioElevenLabsBridge:
 
         async with websockets.connect(url, additional_headers=headers) as el_ws:
             self.el_ws = el_ws
-            logger.info("Connected to ElevenLabs Conversational AI")
+            logger.info("Connected to ElevenLabs for %s", self.ctx.config.name)
 
             t2e = asyncio.create_task(self._twilio_to_elevenlabs())
             e2t = asyncio.create_task(self._elevenlabs_to_twilio())
 
-            done, pending = await asyncio.wait(
-                [t2e, e2t], return_when=asyncio.FIRST_COMPLETED
-            )
+            done, pending = await asyncio.wait([t2e, e2t], return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
                 try:
@@ -174,10 +177,13 @@ class TwilioElevenLabsBridge:
 
         try:
             params = json.loads(raw_params) if isinstance(raw_params, str) else raw_params
-            result = await _dispatch_tool(tool_name, params)
+            result = await self._dispatch_tool(tool_name, params)
             is_error = False
         except Exception as exc:
-            result = f"Sorry, I couldn't complete that action right now. Please call the pro shop at (317) 846-7431."
+            result = (
+                f"Sorry, I couldn't complete that action right now. "
+                f"Please call the pro shop at {self.ctx.config.phone}."
+            )
             is_error = True
             logger.error("Tool %s failed: %s", tool_name, exc, exc_info=True)
 
@@ -189,16 +195,16 @@ class TwilioElevenLabsBridge:
                 "is_error": is_error,
             }))
 
-
-async def _dispatch_tool(name: str, params: dict) -> str:
-    if name == "check_availability":
-        return await asyncio.to_thread(check_availability, **params)
-    if name == "book_tee_time":
-        return await asyncio.to_thread(book_tee_time, **params)
-    if name == "cancel_tee_time":
-        return await asyncio.to_thread(cancel_tee_time, **params)
-    if name == "get_booking_info":
-        return await asyncio.to_thread(get_booking_info, **params)
-    if name == "get_weather":
-        return await get_weather(**params)
-    return f"Unknown tool: {name}"
+    async def _dispatch_tool(self, name: str, params: dict) -> str:
+        p = self.ctx.provider
+        if name == "check_availability":
+            return await p.check_availability(**params)
+        if name == "book_tee_time":
+            return await p.book_tee_time(**params)
+        if name == "cancel_tee_time":
+            return await p.cancel_tee_time(**params)
+        if name == "get_booking_info":
+            return await p.get_booking_info(**params)
+        if name == "get_weather":
+            return await get_weather(self.ctx.config, **params)
+        return f"Unknown tool: {name}"

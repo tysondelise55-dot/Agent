@@ -1,0 +1,34 @@
+{
+  "id": "brookshire",
+  "twilio_phone": "+13178467431",
+  "name": "Brookshire Golf Club",
+  "address": "12120 Brookshire Pkwy, Carmel, Indiana 46033",
+  "phone": "(317) 846-7431",
+  "city": "Carmel,IN,US",
+  "website": "brookshiregolf.com",
+  "course_description": "18 championship holes, Par 72, 6,972 yards from the championship tees. Designed by legendary Indiana architect William Diddel, established in 1970. Cool Creek winds through the majority of the layout. Gently rolling terrain with stately mature trees. Open to the public — all golfers welcome regardless of skill level. Semi-private feel with a welcoming open-door policy. Owned and operated by the City of Carmel — Hamilton County's best golf value.",
+  "hours_description": "Pro Shop opens Monday–Friday at 7:00 AM, Saturday–Sunday at 6:00 AM. First available tee time begins at pro shop opening. Last tee time is approximately 6:30 PM (varies seasonally with sunset). Course is closed in severe weather and during hard freezes in winter.",
+  "fees_description": "Moderately priced — one of the best values in the Indianapolis metro area. Season passes available for frequent golfers. Current rates are best confirmed at brookshiregolf.com or by calling (317) 846-7431. Discount tee times available through GolfNow when booking online.",
+  "amenities_description": "Full-service pro shop with equipment, apparel, and accessories. Clubhouse with bar serving food made to order. Beer specials and weekly live music events. Large reception and event room available for tournaments, outings, and private events. Golf instruction and lessons available — ask the pro shop for details. Golf cart rentals available ($18–$20 per person, confirm current rate with pro shop). Pull carts and club rentals also available.",
+  "extra_facts": "Located off 116th Street in Carmel, Indiana. Ample parking available at the clubhouse. About 20 minutes north of downtown Indianapolis.",
+  "schedule": {
+    "interval_minutes": 10,
+    "first_time_weekday": "07:00",
+    "first_time_weekend": "06:00",
+    "last_time": "18:30",
+    "max_advance_days": 5,
+    "max_players": 4
+  },
+  "booking_provider": {
+    "type": "local_sqlite",
+    "db_path": "bookings_brookshire.db",
+    "confirmation_prefix": "BRK"
+  },
+  "elevenlabs": {
+    "agent_id": "",
+    "voice_name": "James",
+    "model_id": "eleven_turbo_v2_5",
+    "stability": 0.5,
+    "similarity_boost": 0.8
+  }
+}

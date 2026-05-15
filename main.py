@@ -1,11 +1,17 @@
 """
-Brookshire Golf Club AI Agent — FastAPI server
+Golf AI Phone Agent — FastAPI server
 
 Endpoints:
-  POST /voice/incoming   — Twilio webhook; returns TwiML to open a media stream
-  WS   /voice/stream     — Twilio Media Stream WebSocket; bridged to ElevenLabs
-  GET  /health           — Liveness check
+  POST /voice/incoming          — Twilio webhook; validates request + returns TwiML
+  WS   /voice/stream/{call_sid} — Twilio Media Stream WebSocket; bridged to ElevenLabs
+  GET  /health                  — Lists all registered courses and their agent IDs
+
+One server can handle multiple golf courses. Incoming calls are routed by the
+Twilio "To" phone number to the correct course config, ElevenLabs agent, and
+booking provider.
 """
+
+from __future__ import annotations
 
 import logging
 import os
@@ -19,8 +25,10 @@ from twilio.request_validator import RequestValidator
 from twilio.twiml.voice_response import Connect, Stream, VoiceResponse
 
 from agent_setup import ensure_agent_exists
-from database import init_db
+from config import CourseContext, CourseRegistry
+from config.loader import load_all_courses, load_course_config
 from elevenlabs_bridge import TwilioElevenLabsBridge
+from providers import get_provider
 
 load_dotenv()
 
@@ -30,20 +38,37 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-_AGENT_ID: str = ""
+_registry = CourseRegistry()
+_call_ctx: dict[str, CourseContext] = {}   # call_sid → CourseContext
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _AGENT_ID
-    init_db()
-    logger.info("SQLite booking database initialised")
-    _AGENT_ID = await ensure_agent_exists()
-    logger.info("ElevenLabs agent ready: %s", _AGENT_ID)
+    config_source = os.getenv("COURSE_CONFIG_PATH", "courses")
+
+    if os.path.isdir(config_source):
+        all_configs = load_all_courses(config_source)
+    else:
+        cfg = load_course_config(config_source)
+        all_configs = {cfg.id: cfg}
+
+    if not all_configs:
+        raise RuntimeError(f"No course configs found in {config_source!r}")
+
+    for course_id, cfg in all_configs.items():
+        provider = get_provider(cfg)
+        agent_id = await ensure_agent_exists(cfg)
+        ctx = CourseContext(config=cfg, agent_id=agent_id, provider=provider)
+        _registry.register(ctx)
+        logger.info(
+            "Course ready: %s | provider=%s | agent=%s",
+            cfg.name, cfg.booking_provider.type, agent_id,
+        )
+
     yield
 
 
-app = FastAPI(title="Brookshire Golf Club AI Agent", lifespan=lifespan)
+app = FastAPI(title="Golf AI Phone Agent", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
@@ -54,19 +79,33 @@ app = FastAPI(title="Brookshire Golf Club AI Agent", lifespan=lifespan)
 @app.post("/voice/incoming")
 async def incoming_call(request: Request) -> Response:
     """
-    Twilio calls this endpoint when a call arrives on the configured number.
-    We validate the request signature (if AUTH_TOKEN is set) and return TwiML
-    that opens a bidirectional media stream to our WebSocket endpoint.
+    Twilio calls this endpoint for every inbound call.
+    We route by the called number (To), store the CourseContext keyed by
+    CallSid, then return TwiML that opens a media stream to our WebSocket.
     """
     _validate_twilio_request(request)
 
+    form = await request.form()
+    to_number = form.get("To", "")
+    call_sid = form.get("CallSid", "")
+
+    ctx = _registry.get_by_phone(to_number) or _registry.first()
+    if ctx is None:
+        return Response(content="<Response><Say>Service unavailable.</Say></Response>", media_type="application/xml")
+
+    _call_ctx[call_sid] = ctx
+    logger.info("Incoming call %s → %s (%s)", call_sid, to_number, ctx.config.name)
+
     base_url = os.getenv("BASE_URL", "").rstrip("/")
-    ws_url = f"{base_url}/voice/stream".replace("https://", "wss://").replace("http://", "ws://")
+    ws_url = (
+        f"{base_url}/voice/stream/{call_sid}"
+        .replace("https://", "wss://")
+        .replace("http://", "ws://")
+    )
 
     response = VoiceResponse()
     connect = Connect()
-    stream = Stream(url=ws_url)
-    connect.append(stream)
+    connect.append(Stream(url=ws_url))
     response.append(connect)
 
     return Response(content=str(response), media_type="application/xml")
@@ -77,12 +116,18 @@ async def incoming_call(request: Request) -> Response:
 # ---------------------------------------------------------------------------
 
 
-@app.websocket("/voice/stream")
-async def voice_stream(websocket: WebSocket) -> None:
+@app.websocket("/voice/stream/{call_sid}")
+async def voice_stream(websocket: WebSocket, call_sid: str) -> None:
     await websocket.accept()
-    logger.info("Twilio media stream connected")
 
-    bridge = TwilioElevenLabsBridge(websocket, _AGENT_ID)
+    ctx = _call_ctx.pop(call_sid, None) or _registry.first()
+    if ctx is None:
+        await websocket.close()
+        return
+
+    logger.info("Media stream connected for %s (%s)", call_sid, ctx.config.name)
+
+    bridge = TwilioElevenLabsBridge(websocket, ctx)
     try:
         await bridge.run()
     except WebSocketDisconnect:
@@ -91,7 +136,7 @@ async def voice_stream(websocket: WebSocket) -> None:
         logger.error("Bridge error: %s", exc, exc_info=True)
     finally:
         await bridge.cleanup()
-        logger.info("Bridge cleaned up")
+        logger.info("Bridge cleaned up for %s", call_sid)
 
 
 # ---------------------------------------------------------------------------
@@ -103,8 +148,16 @@ async def voice_stream(websocket: WebSocket) -> None:
 async def health() -> dict:
     return {
         "status": "ok",
-        "agent_id": _AGENT_ID,
-        "course": "Brookshire Golf Club, Carmel IN",
+        "courses": [
+            {
+                "id": ctx.config.id,
+                "name": ctx.config.name,
+                "phone": ctx.config.twilio_phone,
+                "provider": ctx.config.booking_provider.type,
+                "agent_id": ctx.agent_id,
+            }
+            for ctx in _registry.all()
+        ],
     }
 
 
@@ -116,7 +169,7 @@ async def health() -> dict:
 def _validate_twilio_request(request: Request) -> None:
     auth_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
     if not auth_token:
-        return  # Skip validation in development when token is not set
+        return
 
     validator = RequestValidator(auth_token)
     url = str(request.url)
